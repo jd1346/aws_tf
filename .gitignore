@@ -1,0 +1,20 @@
+# Local .terraform directories
+**/.terraform/*
+
+# State files (contain sensitive resource details)
+*.tfstate
+*.tfstate.*
+
+# Variable files & plan outputs
+*.tfvars
+*.tfvars.json
+*tfplan*
+
+# Crash logs & lock info
+crash.log
+crash.*.log
+.terraform.tfstate.lock.info
+
+# Local test artifacts & zips
+response.json
+*.zip
