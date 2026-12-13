@@ -1,0 +1,96 @@
+name: Terraform CI & Drift Detection
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  schedule:
+    - cron: "0 6 * * 1" # Weekly Monday 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  TF_WORKING_DIR: finops-scanner-infra/environments/dev
+  AWS_REGION: us-east-1
+
+jobs:
+  drift-and-import-check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::667556708547:role/github-actions-tf-drift-role
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.14.6"
+
+      - name: Setup Python & boto3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install boto3
+
+      - name: Terraform Format & Init
+        run: |
+          terraform fmt -check -recursive ../../
+          terraform init -no-color
+          terraform validate -no-color
+
+      - name: Check Tracked State Drift
+        id: drift
+        continue-on-error: true
+        run: |
+          terraform plan -detailed-exitcode -no-color -out=tfplan
+        # Exit code 0 = no drift, 2 = drift detected, 1 = error
+
+      - name: Scan for Unmanaged Resources & Generate Import Code
+        id: unmanaged
+        run: |
+          python3 ../../../scripts/check_unmanaged.py "${{ env.AWS_REGION }}" "imports.tf"
+          if [ -f "imports.tf" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            terraform plan -generate-config-out=generated_unmanaged.tf -no-color || true
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload Generated Import HCL Artifact
+        if: steps.unmanaged.outputs.found == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-unmanaged-imports
+          path: |
+            ${{ env.TF_WORKING_DIR }}/imports.tf
+            ${{ env.TF_WORKING_DIR }}/generated_unmanaged.tf
+
+      - name: Publish Summary
+        run: |
+          {
+            echo "## Terraform Drift & Unmanaged Resource Report"
+            if [ "${{ steps.drift.outputs.exitcode }}" == "2" ]; then
+              echo "- **Tracked State Drift:** Detected (review plan logs above)"
+            else
+              echo "- **Tracked State Drift:** None"
+            fi
+            if [ "${{ steps.unmanaged.outputs.found }}" == "true" ]; then
+              echo "- **Unmanaged Resources:** Found! Download the \`terraform-unmanaged-imports\` artifact for ready-to-use \`imports.tf\` and \`generated_unmanaged.tf\` files."
+            else
+              echo "- **Unmanaged Resources:** None"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
