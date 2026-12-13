@@ -1,5 +1,6 @@
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 import boto3
 from botocore.exceptions import ClientError
@@ -25,6 +26,15 @@ def assume_audit_role(role_arn: str):
     )
 
 
+def get_target_regions(session):
+    override = os.environ.get("SCAN_REGIONS", "").strip()
+    if override:
+        return [r.strip() for r in override.split(",") if r.strip()]
+    ec2 = session.client("ec2", region_name="us-east-1")
+    resp = ec2.describe_regions(AllRegions=False)
+    return sorted(r["RegionName"] for r in resp.get("Regions", []))
+
+
 def get_metric_stat(cw, namespace, metric_name, dimensions, stat, days=14):
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=days)
@@ -45,7 +55,7 @@ def get_metric_stat(cw, namespace, metric_name, dimensions, stat, days=14):
     return sum(p[stat] for p in points) / len(points)
 
 
-def check_unattached_ebs(ec2):
+def check_unattached_ebs(ec2, region: str):
     findings = []
     paginator = ec2.get_paginator("describe_volumes")
     for page in paginator.paginate(Filters=[{"Name": "status", "Values": ["available"]}]):
@@ -55,31 +65,33 @@ def check_unattached_ebs(ec2):
             vtype = vol["VolumeType"]
             cost = round(size * EBS_PRICE_PER_GB.get(vtype, 0.08), 2)
             findings.append({
+                "region": region,
                 "type": "UNATTACHED_EBS_VOLUME",
                 "resource_id": vol_id,
                 "details": f"{size} GB ({vtype}) unattached",
                 "estimated_monthly_waste_usd": cost,
-                "remediation_cli": f"aws ec2 delete-volume --volume-id {vol_id}",
+                "remediation_cli": f"aws ec2 delete-volume --region {region} --volume-id {vol_id}",
             })
     return findings
 
 
-def check_unassociated_eips(ec2):
+def check_unassociated_eips(ec2, region: str):
     findings = []
     for addr in ec2.describe_addresses().get("Addresses", []):
         if "AssociationId" not in addr:
             alloc_id = addr.get("AllocationId", addr.get("PublicIp"))
             findings.append({
+                "region": region,
                 "type": "UNASSOCIATED_ELASTIC_IP",
                 "resource_id": alloc_id,
                 "details": f"Elastic IP {addr.get('PublicIp')} not associated with any resource",
                 "estimated_monthly_waste_usd": EIP_MONTHLY_USD,
-                "remediation_cli": f"aws ec2 release-address --allocation-id {alloc_id}",
+                "remediation_cli": f"aws ec2 release-address --region {region} --allocation-id {alloc_id}",
             })
     return findings
 
 
-def check_old_snapshots(ec2, max_age_days: int):
+def check_old_snapshots(ec2, region: str, max_age_days: int):
     findings = []
     cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
     paginator = ec2.get_paginator("describe_snapshots")
@@ -91,16 +103,17 @@ def check_old_snapshots(ec2, max_age_days: int):
                 age = (datetime.now(timezone.utc) - snap["StartTime"]).days
                 cost = round(size * SNAPSHOT_PRICE_PER_GB, 2)
                 findings.append({
+                    "region": region,
                     "type": "OLD_EBS_SNAPSHOT",
                     "resource_id": snap_id,
                     "details": f"{size} GB snapshot, {age} days old (threshold: {max_age_days}d)",
                     "estimated_monthly_waste_usd": cost,
-                    "remediation_cli": f"aws ec2 delete-snapshot --snapshot-id {snap_id}",
+                    "remediation_cli": f"aws ec2 delete-snapshot --region {region} --snapshot-id {snap_id}",
                 })
     return findings
 
 
-def check_idle_load_balancers(elbv2, cw, lookback_days=14):
+def check_idle_load_balancers(elbv2, cw, region: str, lookback_days=14):
     findings = []
     paginator = elbv2.get_paginator("describe_load_balancers")
     for page in paginator.paginate():
@@ -108,7 +121,6 @@ def check_idle_load_balancers(elbv2, cw, lookback_days=14):
             lb_arn = lb["LoadBalancerArn"]
             lb_name = lb["LoadBalancerName"]
             lb_type = lb["Type"]
-            # CloudWatch dimension uses the suffix after "loadbalancer/"
             cw_dim_value = lb_arn.split("loadbalancer/")[-1]
 
             if lb_type == "application":
@@ -130,16 +142,17 @@ def check_idle_load_balancers(elbv2, cw, lookback_days=14):
 
             if total is None or total == 0:
                 findings.append({
+                    "region": region,
                     "type": "IDLE_LOAD_BALANCER",
                     "resource_id": lb_name,
                     "details": f"{lb_type.upper()} with 0 traffic over the last {lookback_days} days",
                     "estimated_monthly_waste_usd": est_cost,
-                    "remediation_cli": f"aws elbv2 delete-load-balancer --load-balancer-arn {lb_arn}",
+                    "remediation_cli": f"aws elbv2 delete-load-balancer --region {region} --load-balancer-arn {lb_arn}",
                 })
     return findings
 
 
-def check_underutilized_ec2(ec2, cw, cpu_threshold=5.0, lookback_days=14):
+def check_underutilized_ec2(ec2, cw, region: str, cpu_threshold=5.0, lookback_days=14):
     findings = []
     paginator = ec2.get_paginator("describe_instances")
     for page in paginator.paginate(Filters=[{"Name": "instance-state-name", "Values": ["running"]}]):
@@ -158,30 +171,40 @@ def check_underutilized_ec2(ec2, cw, cpu_threshold=5.0, lookback_days=14):
                 )
                 if avg_cpu is not None and avg_cpu < cpu_threshold:
                     findings.append({
+                        "region": region,
                         "type": "UNDERUTILIZED_EC2_INSTANCE",
                         "resource_id": inst_id,
                         "details": f"{inst_type} averaged {avg_cpu:.2f}% CPU over {lookback_days} days",
-                        "estimated_monthly_waste_usd": 0.0,  # Varies by instance family/pricing model
-                        "remediation_cli": f"aws ec2 stop-instances --instance-ids {inst_id}",
+                        "estimated_monthly_waste_usd": 0.0,
+                        "remediation_cli": f"aws ec2 stop-instances --region {region} --instance-ids {inst_id}",
                     })
     return findings
 
-sns_topic_arn = os.environ.get("SNS_TOPIC_ARN", "")
-if sns_topic_arn and findings:
-    sns = boto3.client("sns")
-    lines = [
-        f"FinOps Scan ({env}) found {len(findings)} item(s) — est. ${total_waste}/mo waste:\n"
+
+def scan_region(session, region: str, max_snap_age: int):
+    ec2 = session.client("ec2", region_name=region)
+    elbv2 = session.client("elbv2", region_name=region)
+    cw = session.client("cloudwatch", region_name=region)
+
+    region_findings = []
+    region_errors = []
+
+    checks = [
+        ("ebs", lambda: check_unattached_ebs(ec2, region)),
+        ("eip", lambda: check_unassociated_eips(ec2, region)),
+        ("snapshots", lambda: check_old_snapshots(ec2, region, max_snap_age)),
+        ("load_balancers", lambda: check_idle_load_balancers(elbv2, cw, region)),
+        ("ec2_cpu", lambda: check_underutilized_ec2(ec2, cw, region)),
     ]
-    for f in findings:
-        lines.append(
-            f"- [{f['type']}] {f['resource_id']}: {f['details']} (${f['estimated_monthly_waste_usd']}/mo)\n"
-            f"  Fix: {f['remediation_cli']}"
-        )
-    sns.publish(
-        TopicArn=sns_topic_arn,
-        Subject=f"FinOps Alert ({env}): {len(findings)} findings (${total_waste}/mo)",
-        Message="\n".join(lines),
-    )
+
+    for name, fn in checks:
+        try:
+            region_findings.extend(fn())
+        except ClientError as exc:
+            region_errors.append({"region": region, "detector": name, "error": str(exc)})
+
+    return region_findings, region_errors
+
 
 def lambda_handler(event, context):
     env = os.environ.get("ENVIRONMENT", "dev")
@@ -190,32 +213,24 @@ def lambda_handler(event, context):
     findings_bucket = os.environ.get("FINDINGS_BUCKET", "")
 
     session = assume_audit_role(role_arn)
-    ec2 = session.client("ec2")
-    elbv2 = session.client("elbv2")
-    cw = session.client("cloudwatch")
+    regions = get_target_regions(session)
 
     findings = []
     errors = []
 
-    checks = [
-        ("ebs", lambda: check_unattached_ebs(ec2)),
-        ("eip", lambda: check_unassociated_eips(ec2)),
-        ("snapshots", lambda: check_old_snapshots(ec2, max_snap_age)),
-        ("load_balancers", lambda: check_idle_load_balancers(elbv2, cw)),
-        ("ec2_cpu", lambda: check_underutilized_ec2(ec2, cw)),
-    ]
-
-    for name, fn in checks:
-        try:
-            findings.extend(fn())
-        except ClientError as exc:
-            errors.append({"detector": name, "error": str(exc)})
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(scan_region, session, r, max_snap_age) for r in regions]
+        for future in as_completed(futures):
+            reg_findings, reg_errors = future.result()
+            findings.extend(reg_findings)
+            errors.extend(reg_errors)
 
     total_waste = round(sum(f["estimated_monthly_waste_usd"] for f in findings), 2)
     report = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "environment": env,
         "scanned_role_arn": role_arn,
+        "regions_scanned": len(regions),
         "finding_count": len(findings),
         "total_estimated_monthly_waste_usd": total_waste,
         "findings": findings,
@@ -231,6 +246,23 @@ def lambda_handler(event, context):
             Key=key,
             Body=json.dumps(report, indent=2),
             ContentType="application/json",
+        )
+
+    sns_topic_arn = os.environ.get("SNS_TOPIC_ARN", "")
+    if sns_topic_arn and findings:
+        sns = boto3.client("sns")
+        lines = [
+            f"FinOps Scan ({env}) across {len(regions)} regions found {len(findings)} item(s) — est. ${total_waste}/mo waste:\n"
+        ]
+        for f in findings:
+            lines.append(
+                f"- [{f['region']}] [{f['type']}] {f['resource_id']}: {f['details']} (${f['estimated_monthly_waste_usd']}/mo)\n"
+                f"  Fix: {f['remediation_cli']}"
+            )
+        sns.publish(
+            TopicArn=sns_topic_arn,
+            Subject=f"FinOps Alert ({env}): {len(findings)} findings (${total_waste}/mo)",
+            Message="\n".join(lines),
         )
 
     return report

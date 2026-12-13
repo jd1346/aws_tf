@@ -35,6 +35,7 @@ data "aws_iam_policy_document" "finops_readonly" {
       "ec2:DescribeSnapshots",
       "ec2:DescribeInstances",
       "ec2:DescribeImages",
+      "ec2:DescribeRegions",
       "rds:DescribeDBInstances",
       "rds:DescribeDBSnapshots",
       "elasticloadbalancing:DescribeLoadBalancers",
