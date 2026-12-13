@@ -28,7 +28,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configure AWS Credentials via OIDC
         uses: aws-actions/configure-aws-credentials@v6.3.2
@@ -43,7 +43,7 @@ jobs:
           terraform_version: "1.14.6"
 
       - name: Setup Python & boto3
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install boto3
@@ -75,7 +75,7 @@ jobs:
 
       - name: Upload Generated Import HCL Artifact
         if: steps.unmanaged.outputs.found == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: terraform-unmanaged-imports
           path: |
