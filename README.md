@@ -1,84 +1,87 @@
+# AWS FinOps Cost-Waste Scanner & Terraform Drift Governance
 
-```markdown
-# AWS FinOps Cost-Waste Scanner
+A $0/month, serverless AWS FinOps scanner and Infrastructure-as-Code (IaC) governance pipeline built with **Terraform**, **Python 3.12**, **AWS Lambda**, and **GitHub Actions (OIDC)**.
 
-A modular, serverless AWS FinOps micro-tool built with **Terraform** and **Python (`boto3`)**. It runs a read-only AWS Lambda scanner that assumes a dedicated audit IAM role, detects common cloud cost waste, estimates monthly savings, and optionally emails a report with exact AWS CLI remediation commands via Amazon SNS.
+It scans all enabled AWS regions in parallel for cloud waste, manages infrastructure with S3-native Terraform state locking, and automatically detects both tracked state drift and unmanaged AWS resources—generating ready-to-review Terraform `import` HCL artifacts.
 
 ---
 
-## Architecture & Repository Layout
+## Architecture & Capabilities
+
+1. **Parallel Multi-Region Waste Scanner (`scanner-src/`)**
+   - Deployed as a read-only Python 3.12 AWS Lambda function in `us-east-1`.
+   - Assumes a least-privilege audit role (`finops-scanner-dev-audit-role`) to scan all enabled AWS regions concurrently.
+   - Identifies idle and orphaned resources (unattached EBS volumes, unassociated Elastic IPs, old/orphaned snapshots, idle Load Balancers, and idle EC2 instances).
+   - Calculates estimated monthly USD waste, generates exact `aws` CLI remediation commands, and sends alerts via Amazon SNS email.
+
+2. **Modular Terraform Infrastructure (`finops-scanner-infra/`)**
+   - Layered structure separating environments (`environments/dev`), composable stacks (`stacks/finops-scanner`), and reusable modules (`iam-scanner-role`, `lambda-worker`, `notifications`).
+   - **S3 Remote State with Native Locking:** Uses `encrypt = true` and `use_lockfile = true` (Terraform `>= 1.10` native `.tflock` locking) with bucket versioning enabled—no DynamoDB table required.
+   - **Ephemeral Dev Workflow:** The S3 state bucket and GitHub OIDC IAM role are provisioned outside `environments/dev`, allowing clean `terraform destroy` teardowns between work sessions while keeping state and CI/CD intact.
+
+3. **Keyless GitHub Actions CI/CD (AWS OIDC)**
+   - Authenticates to AWS using `aws-actions/configure-aws-credentials@v6` and an IAM OIDC trust policy pinned to the repository's `sub` claim—no static AWS access keys stored in GitHub Secrets.
+   - Enforces `terraform fmt -check`, `terraform init`, and `terraform validate` on every push and pull request.
+
+4. **Automated Drift Detection & Unmanaged Resource Import Generator**
+   - **Tracked Drift:** Runs `terraform plan -detailed-exitcode` to flag out-of-band modifications or missing stack resources.
+   - **Unmanaged Discovery (`scripts/check_unmanaged.py`):** Compares live AWS resources (`aws_instance`, `aws_ebs_volume`, `aws_lambda_function`) against `terraform show -json`.
+   - **Auto-Generated Import HCL:** Writes native `import {}` blocks to `imports.tf` and runs `terraform plan -generate-config-out=generated_unmanaged.tf`. When unmanaged resources are found, both files are uploaded as the **`terraform-unmanaged-imports`** GitHub Actions artifact and linked in the Job Summary.
+
+---
+
+## Repository Structure
 
 ```text
 aws_tf/
-├── .gitignore
-├── README.md
+├── .github/
+│   └── workflows/
+│       └── terraform-drift.yml      # OIDC CI/CD, drift detection & import artifact pipeline
+├── finops-scanner-infra/
+│   ├── environments/
+│   │   └── dev/
+│   │       ├── backend.tf           # S3 remote backend with native .tflock locking
+│   │       ├── main.tf              # Dev environment root configuration
+│   │       └── ...
+│   ├── modules/
+│   │   ├── iam-scanner-role/        # Least-privilege read-only audit IAM role
+│   │   ├── lambda-worker/           # Lambda packaging, execution role, CloudWatch logs
+│   │   └── notifications/           # SNS alert topic and email subscription
+│   └── stacks/
+│       └── finops-scanner/          # Composable FinOps scanner stack
 ├── scanner-src/
-│   └── handler.py                       # Python Lambda scanner (5 waste detectors)
-└── finops-scanner-infra/
-    ├── environments/
-    │   └── dev/
-    │       └── main.tf                  # Dev environment root (on-demand, $0/mo)
-    ├── stacks/
-    │   └── finops-scanner/
-    │       ├── main.tf                  # Composes worker, audit role, scheduler, S3, SNS
-    │       └── variables.tf             # Feature flags and stack inputs
-    └── modules/
-        ├── iam-scanner-role/            # Read-only audit role assumed via STS
-        ├── lambda-worker/               # Lambda function, execution role, CloudWatch logs
-        └── notifications/               # Optional SNS topic and email subscription
-
+│   └── handler.py                   # Multi-region parallel Python scanner
+├── scripts/
+│   └── check_unmanaged.py           # Live AWS vs. Terraform state diff & import block generator
+├── .gitignore
+└── README.md
 ```
-
----
-
-## What It Detects
-
-The scanner is **strictly read-only**—it never modifies or deletes AWS resources. Every finding includes an estimated monthly waste figure and a copy-paste AWS CLI command to remediate it.
-
-| Detector | Condition Flagged | Default Threshold |
-| --- | --- | --- |
-| **Unattached EBS Volumes** | Volumes in `available` state | Immediate |
-| **Unassociated Elastic IPs** | Allocated EIPs not bound to a resource | Immediate |
-| **Old EBS Snapshots** | Self-owned snapshots older than threshold | `90` days (`SNAPSHOT_MAX_AGE`) |
-| **Idle Load Balancers** | ALBs with `0` `RequestCount` or NLBs with `0` `ProcessedBytes` | 14-day CloudWatch lookback |
-| **Underutilized EC2 Instances** | Running instances averaging `< 5%` CPU (skips tag `FinOpsExempt=true`) | 14-day CloudWatch lookback |
-
----
-
-## Estimated Cost
-
-* **`dev` environment:** **$0.00/month** (falls within AWS permanent free tiers for Lambda, CloudWatch Logs/Metrics, and SNS email notifications; scheduler, S3 bucket, and Cost Explorer are disabled by default).
-* **`prod` environment:** **~$0.05–$0.25/month** when enabling the S3 findings bucket and weekly Cost Explorer API queries (`$0.01/request`).
 
 ---
 
 ## Prerequisites
 
-* [Terraform](https://developer.hashicorp.com/terraform/downloads) `>= 1.4.0`
-* [AWS CLI](https://aws.amazon.com/cli/) configured with credentials for your target account
-* AWS Provider `~> 6.0` and Archive Provider `~> 2.4`
+- **Terraform** `>= 1.10` (required for native S3 `use_lockfile = true`)
+- **AWS CLI** v2 configured with permissions to deploy IAM, Lambda, SNS, and S3
+- **Python** `3.12+` with `boto3` (for local testing and unmanaged-resource script)
+- **One-Time Account Bootstrap (Out-of-Band):**
+  - Versioned, private S3 bucket for remote Terraform state
+  - AWS IAM OIDC Identity Provider (`https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`)
+  - IAM Role (`github-actions-tf-drift-role`) with `ReadOnlyAccess` and S3 state/lockfile permissions, trusted by this repository's OIDC `sub` claim
 
 ---
 
-## Quick Start (Dev)
+## Local Usage
 
-1. **Navigate to the `dev` environment:**
+### Deploy the Dev Stack
 ```powershell
 cd finops-scanner-infra/environments/dev
-
-```
-
-
-2. **Initialize and deploy:**
-```powershell
 terraform init
+terraform plan
 terraform apply
-
 ```
 
-
-*(If `alert_email` is configured in `main.tf`, check your inbox and click **Confirm subscription** on the AWS SNS email before testing alerts.)*
-3. **Invoke the scanner manually:**
+### Run the Scanner On-Demand
 ```powershell
 aws lambda invoke `
   --function-name finops-scanner-dev `
@@ -88,56 +91,39 @@ aws lambda invoke `
   response.json
 
 Get-Content response.json
-
 ```
 
-
-4. **Tear down when finished testing:**
+### Tear Down After Working (Keeps S3 State & OIDC Intact)
 ```powershell
+cd finops-scanner-infra/environments/dev
 terraform destroy
-
 ```
-
-
 
 ---
 
-## Configuration Flags (`stacks/finops-scanner`)
+## CI/CD & Drift Workflow
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `environment` | *(required)* | Environment label (`dev`, `prod`) |
-| `source_dir` | *(required)* | Path to `scanner-src` directory |
-| `alert_email` | `""` | Email address for SNS alerts (omits SNS module if empty) |
-| `enable_scheduler` | `false` | Creates an EventBridge cron rule (`cron(0 2 ? * MON *)`) |
-| `enable_findings_bucket` | `false` | Creates an S3 bucket to archive JSON scan reports |
-| `enable_cost_explorer` | `false` | Grants read-only Cost Explorer permissions to the audit role |
-| `snapshot_age_threshold_days` | `90` | Minimum age in days to flag self-owned EBS snapshots |
-| `external_target_role_arns` | `[]` | Additional cross-account audit role ARNs the Lambda can assume |
+The **Terraform CI & Drift Detection** workflow (`.github/workflows/terraform-drift.yml`) runs on:
+- Every push or pull request to `master`
+- Manual trigger (**Actions > Terraform CI & Drift Detection > Run workflow**)
+- Scheduled weekly audit (Mondays at `06:00 UTC`)
+
+### Adopting Unmanaged Resources from Artifacts
+1. Open the completed workflow run in the **Actions** tab and click **Summary**.
+2. Download the **`terraform-unmanaged-imports`** artifact (contains `imports.tf` and `generated_unmanaged.tf`).
+3. Move both files into `finops-scanner-infra/environments/dev/`.
+4. Review `generated_unmanaged.tf` and remove any read-only/computed provider attributes (such as `arn` or `create_time`).
+5. Run `terraform plan` and `terraform apply` to cleanly import the resource into Terraform state.
 
 ---
 
-## Example Output
+## Cost Breakdown
 
-```json
-{
-  "timestamp_utc": "2026-12-12T03:17:35.182400+00:00",
-  "environment": "dev",
-  "scanned_role_arn": "arn:aws:iam::<account-id>:role/finops-scanner-dev-audit-role",
-  "finding_count": 0,
-  "total_estimated_monthly_waste_usd": 0,
-  "findings": []
-}
-
-```
-
-```
-
-Once saved, commit and push it with:
-
-```powershell
-git add README.md
-git commit -m "Add project README"
-git push origin master
-
-```
+| Component | Estimated Monthly Cost |
+| :--- | :--- |
+| AWS Lambda (on-demand / weekly runs) | $0.00 (Free Tier) |
+| Amazon SNS (email alerts) | $0.00 (Free Tier) |
+| Amazon S3 (remote state + `.tflock`) | ~$0.00 |
+| CloudWatch Logs (7-day retention) | $0.00 (Free Tier) |
+| GitHub Actions (CI/CD & drift checks) | $0.00 (Free Tier) |
+| **Total** | **~$0.00 / month** |
