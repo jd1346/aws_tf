@@ -18,3 +18,9 @@ crash.*.log
 # Local test artifacts & zips
 response.json
 *.zip
+
+# Local user-specific Terraform configs
+backend.hcl
+!*.tfvars.example
+imports.tf
+generated_unmanaged.tf

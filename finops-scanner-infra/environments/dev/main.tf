@@ -14,16 +14,16 @@ terraform {
 }
 
 provider "aws" {
-  region = "us-east-1"
+  region = var.aws_region
 }
 
 module "finops_scanner" {
   source = "../../stacks/finops-scanner"
 
-  environment            = "dev"
+  environment            = var.environment
   source_dir             = "${path.module}/../../../scanner-src"
   enable_scheduler       = false
   enable_findings_bucket = false
   enable_cost_explorer   = false
-  alert_email            = "jd1346@gmail.com"
+  alert_email            = var.alert_email
 }

@@ -1,0 +1,2 @@
+bucket = "finops-scanner-tfstate-<YOUR-AWS-ACCOUNT-ID>"
+region = "us-east-1"
