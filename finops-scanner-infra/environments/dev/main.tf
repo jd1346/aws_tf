@@ -25,5 +25,5 @@ module "finops_scanner" {
   enable_scheduler       = false
   enable_findings_bucket = false
   enable_cost_explorer   = false
-  alert_email = "jd1346@gmail.com"
+  alert_email            = "jd1346@gmail.com"
 }
